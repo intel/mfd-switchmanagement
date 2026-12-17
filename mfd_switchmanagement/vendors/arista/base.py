@@ -5,10 +5,11 @@
 import logging
 import re
 from enum import Enum
-from typing import Any, Iterable
+from typing import Any, Dict, Iterable
 from mfd_common_libs import add_logging_level, log_levels
 
 from ...base import Switch
+from ...data_structures import PortChannel, PortChannelMember, PortChannelProtocol, PortOctets
 from ...utils.match import any_match
 from ...exceptions import SwitchException
 
@@ -39,6 +40,11 @@ class Arista(Switch):
     )
     PORT_CHANNEL_REGEX = re.compile(r"^port-channel(\s+\d+(,\s*\d+)*)?$", re.A | re.I)
     ERROR_CORRECTION_REGEX = re.compile(r"(\S+\s+){3}(?P<operational>\S+)")
+    PORT_CHANNEL_ID_REGEX = re.compile(r"^Port Channel Port-Channel(?P<id>\d+):", re.M | re.I)
+    PORT_CHANNEL_SUMMARY_REGEX = re.compile(
+        r"^[ \t]*Po(?P<id>\d+)\((?P<state>\w+)\)[ \t]+(?P<protocol>\S+)(?P<members>.*)$", re.M
+    )
+    PORT_CHANNEL_MEMBER_REGEX = re.compile(r"(?P<name>[^\s(]+)\((?P<flags>[^)]*)\)")
 
     def shutdown(self, shutdown: bool, port: str) -> None:
         """
@@ -414,6 +420,75 @@ class Arista(Switch):
         """
         self._validate_port_and_port_channel_syntax(port_channel=port_channel)
         return self._connection.send_command(f"show {port_channel or 'port-channel'}")
+
+    def get_port_channels(self) -> Dict[int, PortChannel]:
+        """
+        Get port-channels configured on the switch.
+
+        Port-channels without members are listed only by 'show port-channel', so both outputs are combined.
+
+        :return: port-channels by their number
+        """
+        port_channels = {
+            int(match.group("id")): PortChannel(id=int(match.group("id")), is_up=False)
+            for match in self.PORT_CHANNEL_ID_REGEX.finditer(self.show_port_channel())
+        }
+        summary = self._connection.send_command("show port-channel summary")
+        for match in self.PORT_CHANNEL_SUMMARY_REGEX.finditer(summary):
+            pc_id = int(match.group("id"))
+            port_channel = port_channels.setdefault(pc_id, PortChannel(id=pc_id, is_up=False))
+            port_channel.is_up = match.group("state") == "U"
+            protocol = match.group("protocol").lower()
+            if protocol.startswith("lacp"):
+                port_channel.protocol = PortChannelProtocol.LACP
+            elif protocol == "static":
+                port_channel.protocol = PortChannelProtocol.STATIC
+            for member in self.PORT_CHANNEL_MEMBER_REGEX.finditer(match.group("members")):
+                name = re.sub(r"^Et(?=\d)", "Ethernet", member.group("name"))
+                flags = member.group("flags")
+                # uppercase 'P' - bundled in port-channel; lowercase 'p' means LACP passive in the legend
+                port_channel.members[name] = PortChannelMember(name=name, active="P" in flags, flags=flags)
+        return port_channels
+
+    def get_port_octets(self, port: str) -> PortOctets:
+        """
+        Get octet counters of the ethernet port.
+
+        :param port: port of switch
+        :return: input and output octets
+        :raises SwitchException: when counters cannot be read from the output
+        """
+        self._validate_port_and_port_channel_syntax(ethernet_port=port)
+        output = self._connection.send_command(f"show interfaces {port} counters")
+        octets = {}
+        column = None
+        for line in output.splitlines():
+            if "InOctets" in line:
+                column = "in"
+            elif "OutOctets" in line:
+                column = "out"
+            elif column and (match := re.match(r"^\s*\S+\s+(?P<octets>\d+)\b", line)):
+                octets[column] = int(match.group("octets"))
+                column = None
+        if len(octets) != 2:
+            raise SwitchException(f"Cannot read octet counters of port {port} from output: {output}")
+        return PortOctets(in_octets=octets["in"], out_octets=octets["out"])
+
+    def set_lacp_rate(self, port: str, rate: str) -> None:
+        """Set LACP rate on ethernet port.
+
+        :param port: port of switch
+        :param rate: rate of lacp frames: "fast" (1 second) or "normal" (30 seconds while synchronized)
+        :raises ValueError when rate is incorrect
+        """
+        self._validate_port_and_port_channel_syntax(ethernet_port=port)
+        allowed_values = ["fast", "normal"]
+        if rate not in allowed_values:
+            raise ValueError(f"{rate} is incorrect option for LACP rate")
+
+        # Arista names the LACP rate setting "lacp timer"
+        commands = ["configure terminal", f"interface {port}", f"lacp timer {rate}", "end"]
+        self._connection.send_command_list(commands)
 
     def show_port_running_config(self, port: str) -> str:
         """

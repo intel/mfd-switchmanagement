@@ -5,6 +5,7 @@ from pytest import fixture, mark, raises
 from textwrap import dedent
 
 from mfd_switchmanagement import DellOS10
+from mfd_switchmanagement.data_structures import PortChannelProtocol, PortOctets
 from mfd_switchmanagement.exceptions import SwitchException
 from mfd_switchmanagement.vendors.dell.dell_os10.base import BreakOutMode
 
@@ -1374,3 +1375,78 @@ class TestDellOS10:
         # Act & Assert
         with raises(ValueError, match="Invalid port format"):
             switch.disable_pfc(port)
+
+    SUMMARY_HEADER = dedent(
+        """\
+
+        Flags:  D - Down    I - member up but inactive    P - member up and active
+                U - Up (port-channel)    F - Fallback Activated    IND - LACP Individual
+        --------------------------------------------------------------------------------
+        Group Port-Channel           Type     Protocol  Member Ports
+        --------------------------------------------------------------------------------
+        """
+    )
+
+    @mark.parametrize("legend_without_ind", [False, True])
+    def test_get_port_channels_empty(self, switch, mocker, legend_without_ind):
+        header = self.SUMMARY_HEADER
+        if legend_without_ind:
+            header = header.replace("    IND - LACP Individual", "")
+        switch._connection = mocker.Mock()
+        switch._connection.send_command.return_value = header
+        assert switch.get_port_channels() == {}
+        switch._connection.send_command.assert_called_once_with("show port-channel summary")
+
+    def test_get_port_channels(self, switch, mocker):
+        switch._connection = mocker.Mock()
+        switch._connection.send_command.return_value = self.SUMMARY_HEADER + dedent(
+            """\
+            22   port-channel22   (U)     Eth      STATIC    1/1/2:1(P) 1/1/7:1(P)
+            222  port-channel222  (U)     Eth      DYNAMIC   1/1/8:1(I) 1/1/11:5(P)
+            129  port-channel129  (D)     Eth      STATIC
+            2000 port-channel2000 (D)     Eth      DYNAMIC
+            """
+        )
+        port_channels = switch.get_port_channels()
+
+        assert sorted(port_channels) == [22, 129, 222, 2000]
+        assert port_channels[22].protocol == PortChannelProtocol.STATIC
+        assert port_channels[22].is_up is True
+        assert {name: member.active for name, member in port_channels[22].members.items()} == {
+            "1/1/2:1": True,
+            "1/1/7:1": True,
+        }
+        assert port_channels[222].protocol == PortChannelProtocol.LACP
+        assert {name: member.active for name, member in port_channels[222].members.items()} == {
+            "1/1/8:1": False,
+            "1/1/11:5": True,
+        }
+        assert port_channels[222].members["1/1/8:1"].flags == "I"
+        assert port_channels[129].is_up is False
+        assert port_channels[129].members == {}
+        assert port_channels[2000].members == {}
+
+    def test_get_port_octets(self, switch, mocker):
+        switch._connection = mocker.Mock()
+        switch._connection.send_command.return_value = dedent(
+            """\
+            Ethernet 1/1/2:1 is up, line protocol is up
+            Input statistics:
+                 930737807742 packets, 814575034330822 octets
+                 1151 64-byte pkts, 438048 over 64-byte pkts, 10696 over 127-byte pkts
+                 7.6829169565e+10 over 1023-byte pkts
+            Output statistics:
+                 248353281219 packets, 16649509041070 octets
+                 8463700 64-byte pkts, 248343594253 over 64-byte pkts, 90207 over 127-byte pkts
+            """
+        )
+        assert switch.get_port_octets("Eth 1/1/2:1") == PortOctets(
+            in_octets=814575034330822, out_octets=16649509041070
+        )
+        switch._connection.send_command.assert_called_once_with("show interface ethernet 1/1/2:1")
+
+    def test_get_port_octets_unreadable_output(self, switch, mocker):
+        switch._connection = mocker.Mock()
+        switch._connection.send_command.return_value = "% Error: Illegal parameter."
+        with raises(SwitchException, match="Cannot read octet counters"):
+            switch.get_port_octets("ethernet 1/1/2:1")

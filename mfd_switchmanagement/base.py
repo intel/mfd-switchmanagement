@@ -9,10 +9,11 @@ from abc import ABC
 from enum import Enum
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 from .connections.base import BaseSwitchConnection
 from .connections.ssh import SSHSwitchConnection
+from .data_structures import PortChannel, PortOctets
 from .exceptions import SwitchException
 
 if typing.TYPE_CHECKING:
@@ -422,6 +423,23 @@ class Switch(ABC):
         :return: list of LLDPlinks
         """
         raise NotImplementedError("Get LLDP neighbors is not implemented for this switch yet")
+
+    def get_port_channels(self) -> Dict[int, PortChannel]:
+        """
+        Get port-channels configured on the switch.
+
+        :return: port-channels by their number
+        """
+        raise NotImplementedError("Get port-channels is not implemented for this switch yet")
+
+    def get_port_octets(self, port: str) -> PortOctets:
+        """
+        Get octet counters of the ethernet port.
+
+        :param port: port of switch
+        :return: input and output octets
+        """
+        raise NotImplementedError("Get port octets is not implemented for this switch yet")
 
     def get_port_dcbx_version(self, port: str) -> str:
         """
