@@ -6,6 +6,7 @@ from textwrap import dedent
 
 from mfd_switchmanagement import Arista
 from mfd_switchmanagement.connections.ssh import SSHSwitchConnection
+from mfd_switchmanagement.data_structures import PortChannelProtocol, PortOctets
 from mfd_switchmanagement.exceptions import SwitchException
 from mfd_switchmanagement.vendors.arista.base import FecMode
 
@@ -455,3 +456,103 @@ class TestArista:
         switch._connection.send_configuration.assert_any_call([f"default interface {port}"])
         switch.configure_dcbx_ets_traffic_class.assert_called_once_with(class_bandwidth={1: 100}, disable=True)
         switch.configure_dcbx_qos_map.assert_called_once_with(cos_to_tc_map={3: 1}, disable=True)
+
+    SUMMARY_HEADER = dedent(
+        """\
+
+                          Flags
+        -------------------------- ----------------------------- -------------------------
+           a - LACP Active            p - LACP Passive           * - static fallback
+           F - Fallback enabled       f - Fallback configured    ^ - individual fallback
+           U - In Use                 D - Down
+           + - In-Sync                - - Out-of-Sync            i - incompatible with agg
+           P - bundled in Po          s - suspended              G - Aggregable
+           I - Individual             S - ShortTimeout           w - wait for agg
+
+        """
+    )
+
+    def _port_channels(self, switch, mocker, show_port_channel, summary):
+        switch._connection.send_command = mocker.Mock(side_effect=[show_port_channel, self.SUMMARY_HEADER + summary])
+        return switch.get_port_channels()
+
+    def test_get_port_channels_lacp(self, switch, mocker):
+        summary = dedent(
+            """\
+            Number of channels in use: 1
+            Number of aggregators: 1
+
+               Port-Channel       Protocol    Ports
+            ------------------ -------------- ------------------------
+               Po222(U)           LACP(a)     Et15/1(PG+) Et16/1(PG+)
+            """
+        )
+        port_channels = self._port_channels(
+            switch, mocker, "Port Channel Port-Channel222:\n  Active Ports: Ethernet16/1 Ethernet15/1\n", summary
+        )
+        assert list(port_channels) == [222]
+        assert port_channels[222].is_up is True
+        assert port_channels[222].protocol == PortChannelProtocol.LACP
+        assert {name: member.active for name, member in port_channels[222].members.items()} == {
+            "Ethernet15/1": True,
+            "Ethernet16/1": True,
+        }
+        assert port_channels[222].members["Ethernet15/1"].flags == "PG+"
+
+    def test_get_port_channels_static(self, switch, mocker):
+        summary = "   Po222(U)           Static      Et15/1(P) Et16/1(P)\n"
+        port_channels = self._port_channels(switch, mocker, "Port Channel Port-Channel222:\n", summary)
+        assert port_channels[222].protocol == PortChannelProtocol.STATIC
+        assert all(member.active for member in port_channels[222].members.values())
+
+    def test_get_port_channels_members_not_bundled(self, switch, mocker):
+        summary = "   Po222(D)           LACP(a)     Et15/1(wG+) Et16/1(iG-)\n"
+        port_channels = self._port_channels(switch, mocker, "Port Channel Port-Channel222:\n", summary)
+        assert port_channels[222].is_up is False
+        assert not any(member.active for member in port_channels[222].members.values())
+
+    def test_get_port_channels_without_members_listed_only_by_show_port_channel(self, switch, mocker):
+        show_port_channel = (
+            "Port Channel Port-Channel222:\n  No Active Ports\n\nPort Channel Port-Channel5:\n  No Active Ports\n"
+        )
+        summary = "   Po5(D)           LACP(a)     Et1/1(G-)\n"
+        port_channels = self._port_channels(switch, mocker, show_port_channel, summary)
+        assert sorted(port_channels) == [5, 222]
+        assert port_channels[222].members == {}
+        assert port_channels[222].protocol is None
+        assert port_channels[222].is_up is False
+
+    def test_get_port_channels_none(self, switch, mocker):
+        assert self._port_channels(switch, mocker, "", "") == {}
+
+    def test_get_port_octets(self, switch, mocker):
+        switch._connection.send_command = mocker.Mock(
+            return_value=dedent(
+                """\
+                Port                           InOctets     InUcastPkts     InMcastPkts     InBcastPkts
+                Et15/1                  171764617097638   2561601475414             659             974
+
+                Port                          OutOctets    OutUcastPkts    OutMcastPkts    OutBcastPkts
+                Et15/1                 5955661628238832   9923201302240          726358            4992
+                """
+            )
+        )
+        assert switch.get_port_octets("Ethernet15/1") == PortOctets(
+            in_octets=171764617097638, out_octets=5955661628238832
+        )
+        switch._connection.send_command.assert_called_once_with("show interfaces Ethernet15/1 counters")
+
+    def test_get_port_octets_unreadable_output(self, switch, mocker):
+        switch._connection.send_command = mocker.Mock(return_value="% Invalid input")
+        with raises(SwitchException, match="Cannot read octet counters"):
+            switch.get_port_octets("Ethernet15/1")
+
+    def test_set_lacp_rate(self, switch, mocker):
+        port = "Ethernet15/1"
+        with raises(ValueError, match="slow is incorrect option for LACP rate"):
+            switch.set_lacp_rate(port, "slow")
+        for rate in ("fast", "normal"):
+            switch.set_lacp_rate(port, rate)
+            switch._connection.send_command_list.assert_called_with(
+                ["configure terminal", f"interface {port}", f"lacp timer {rate}", "end"]
+            )

@@ -10,6 +10,7 @@ from typing import Optional, List, Dict
 from mfd_common_libs import add_logging_level, log_levels
 
 from mfd_switchmanagement.base import LLDPlink
+from mfd_switchmanagement.data_structures import PortChannel, PortChannelMember, PortChannelProtocol, PortOctets
 from mfd_switchmanagement.exceptions import SwitchException
 from mfd_switchmanagement.utils.match import any_match
 from ..dell_os9 import DellOS9
@@ -43,6 +44,15 @@ class DellOS10(DellOS9):
     MINIMUM_FRAME_SIZE = 1312
     MAXIMUM_FRAME_SIZE = 9216
     MAXIMUM_SUPPORT_TRAFFIC_CLASSES = 4
+    PORT_CHANNEL_SUMMARY_REGEX = re.compile(
+        r"^[ \t]*(?P<id>\d+)[ \t]+port-channel\d+[ \t]+\((?P<state>\w+)\)[ \t]+\S+[ \t]+(?P<protocol>\w+)"
+        r"(?P<members>.*)$",
+        re.M | re.I,
+    )
+    PORT_CHANNEL_MEMBER_REGEX = re.compile(r"(?P<name>\d+/\d+/\d+(?::\d+)?)\((?P<flags>[^)]*)\)")
+    INTERFACE_OCTETS_REGEX = re.compile(
+        r"^(?P<direction>Input|Output) statistics:[ \t]*\n[ \t]*\d+ packets, (?P<octets>\d+) octets", re.M
+    )
 
     def _convert_port_name(self, port: str) -> str:
         """
@@ -865,6 +875,43 @@ class DellOS10(DellOS9):
         self._validate_port_and_port_channel_syntax(port_channel=port)
         commands = ["configure terminal", f"no interface {self._convert_port_name(port)}"]
         self._connection.send_command_list(commands)
+
+    def get_port_channels(self) -> Dict[int, PortChannel]:
+        """
+        Get port-channels configured on the switch.
+
+        :return: port-channels by their number
+        """
+        port_channels = {}
+        summary = self._connection.send_command("show port-channel summary")
+        for match in self.PORT_CHANNEL_SUMMARY_REGEX.finditer(summary):
+            protocol = {"static": PortChannelProtocol.STATIC, "dynamic": PortChannelProtocol.LACP}.get(
+                match.group("protocol").lower()
+            )
+            port_channel = PortChannel(id=int(match.group("id")), is_up=match.group("state") == "U", protocol=protocol)
+            for member in self.PORT_CHANNEL_MEMBER_REGEX.finditer(match.group("members")):
+                name, flags = member.group("name"), member.group("flags")
+                port_channel.members[name] = PortChannelMember(name=name, active="P" in flags, flags=flags)
+            port_channels[port_channel.id] = port_channel
+        return port_channels
+
+    def get_port_octets(self, port: str) -> PortOctets:
+        """
+        Get octet counters of the ethernet port.
+
+        :param port: port of switch
+        :return: input and output octets
+        :raises SwitchException: when counters cannot be read from the output
+        """
+        self._validate_port_and_port_channel_syntax(ethernet_port=port)
+        output = self._connection.send_command(f"show interface {self._convert_port_name(port)}")
+        octets = {
+            match.group("direction"): int(match.group("octets"))
+            for match in self.INTERFACE_OCTETS_REGEX.finditer(output)
+        }
+        if len(octets) != 2:
+            raise SwitchException(f"Cannot read octet counters of port {port} from output: {output}")
+        return PortOctets(in_octets=octets["Input"], out_octets=octets["Output"])
 
     def configure_qos_pfc_interface(
         self,
